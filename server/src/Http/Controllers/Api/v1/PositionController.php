@@ -8,6 +8,7 @@ use Fleetbase\FleetOps\Models\Driver;
 use Fleetbase\FleetOps\Models\Position;
 use Fleetbase\FleetOps\Models\Vehicle;
 use Fleetbase\FleetOps\Support\Utils;
+use Fleetbase\FleetOps\Support\WriteConflict;
 use Fleetbase\Http\Controllers\Controller;
 use Fleetbase\LaravelMysqlSpatial\Types\Point;
 use Illuminate\Http\Request;
@@ -78,9 +79,25 @@ class PositionController extends Controller
 
         $result = ['inserted' => 0, 'duplicates' => 0, 'drivers_updated' => 0, 'vehicles_updated' => 0, 'moved' => [], 'vehicles' => []];
         if ($accepted) {
-            // Retried on deadlock or lock wait timeout. The closure has no side
+            // Retried when the write or its COMMIT loses a write conflict (a
+            // deadlock, or a Galera certification failure on a multi-writer
+            // cluster). WriteConflict::retry rolls back before every new
+            // attempt: Laravel's own retry after a failed COMMIT does not, and
+            // the next attempt then dies with "There is already an active
+            // transaction" (dispatch-fleetbase #85). The closure has no side
             // effects outside the database, so a retry starts clean.
-            $result = DB::transaction(fn () => $this->write($accepted, $companyUuid), 3);
+            try {
+                $result = WriteConflict::retry(DB::connection(), fn () => $this->write($accepted, $companyUuid));
+            } catch (\Throwable $e) {
+                if (!WriteConflict::isConflict($e) && !WriteConflict::isStaleTransaction($e)) {
+                    throw $e;
+                }
+
+                // Still conflicting after every attempt: nothing was written,
+                // so the client can send the same batch again (point ids make
+                // a replay safe).
+                return WriteConflict::response('batch');
+            }
         }
 
         // Only after commit: a rolled back batch never reaches the console.

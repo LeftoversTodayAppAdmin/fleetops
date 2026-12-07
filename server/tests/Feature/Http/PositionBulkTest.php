@@ -238,3 +238,72 @@ test('exactly 2000 points are accepted', function () {
 
     expect(bulkCall($points, false)->getData(true)['inserted'])->toBe(2000);
 });
+
+// A connection whose COMMIT loses a write conflict, like a Galera node that
+// fails certification, for the first $conflicts commits (dispatch-fleetbase
+// #85). The failed COMMIT leaves the transaction open on the connection,
+// which is the state that makes Laravel's own COMMIT-time retry die with
+// "There is already an active transaction".
+class BulkFlakyCommitPdo extends PDO
+{
+    public int $conflicts = 0;
+    public int $commits   = 0;
+
+    public function commit(): bool
+    {
+        $this->commits++;
+        if ($this->commits <= $this->conflicts) {
+            $e = new PDOException('SQLSTATE[40001]: Serialization failure: 1213 Deadlock found when trying to get lock; try restarting transaction');
+            (new ReflectionProperty(PDOException::class, 'code'))->setValue($e, '40001');
+
+            throw $e;
+        }
+
+        return parent::commit();
+    }
+}
+
+function bulkFlakyCommit(int $conflicts): BulkFlakyCommitPdo
+{
+    $config = DB::connection()->getConfig();
+    $pdo    = new BulkFlakyCommitPdo("mysql:host={$config['host']};port={$config['port']};dbname={$config['database']};charset=utf8mb4", $config['username'], $config['password'], [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+    $pdo->conflicts = $conflicts;
+    DB::connection()->setPdo($pdo);
+    DB::connection()->setReadPdo($pdo);
+
+    return $pdo;
+}
+
+afterEach(fn () => DB::purge());
+
+test('a commit that loses a write conflict is rolled back and retried, and the batch lands once', function () {
+    $d1  = bulkDriver('1');
+    $pdo = bulkFlakyCommit(2);
+
+    $res = bulkCall([bulkPoint('driver_t1', 60, 47.6, -122.3), bulkPoint('driver_t1', 30, 47.61, -122.31)]);
+
+    expect($res->getStatusCode())->toBe(200)
+        ->and($pdo->commits)->toBe(3)
+        ->and($res->getData(true))->toMatchArray(['inserted' => 2, 'duplicates' => 0, 'drivers_updated' => 1])
+        ->and(DB::table('positions')->count())->toBe(2)
+        ->and(bulkLocation('drivers', $d1))->toBe('47.610000 -122.310000')
+        ->and(DB::transactionLevel())->toBe(0);
+    Event::assertDispatchedTimes(DriverLocationChanged::class, 1);
+});
+
+test('a write conflict that persists answers 503 with Retry-After, writes nothing and broadcasts nothing', function () {
+    $d1  = bulkDriver('1');
+    $pdo = bulkFlakyCommit(99);
+
+    $res = bulkCall([bulkPoint('driver_t1', 60, 47.6, -122.3)]);
+
+    expect($res->getStatusCode())->toBe(503)
+        ->and($res->headers->get('Retry-After'))->toBe('1')
+        ->and($res->getContent())->not->toContain('SQL')
+        ->and($pdo->commits)->toBe(3)
+        ->and(DB::transactionLevel())->toBe(0);
+    DB::purge();
+    expect(DB::table('positions')->count())->toBe(0)
+        ->and(bulkLocation('drivers', $d1))->toBe('0.000000 0.000000');
+    Event::assertNotDispatched(DriverLocationChanged::class);
+});
