@@ -4,7 +4,9 @@ namespace Fleetbase\FleetOps\Console\Commands;
 
 use Fleetbase\FleetOps\Models\Order;
 use Fleetbase\FleetOps\Support\Utils;
+use Fleetbase\FleetOps\Support\WriteConflict;
 use Illuminate\Console\Command;
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Carbon;
 
 class DispatchOrders extends Command
@@ -45,11 +47,23 @@ class DispatchOrders extends Command
 
         // Dispatch each order
         foreach ($orders as $order) {
-            if ($order->shouldDispatch()) {
-                $order->dispatch();
-                $this->info('Order ' . $order->public_id . ' dispatched successfully (' . $order->scheduled_at . ').');
-            } else {
-                $this->warn('Order ' . $order->public_id . ' is not ready for dispatch (' . $order->scheduled_at . ').');
+            // When this command runs on several servers against a multi-writer
+            // database (MariaDB Galera), two of them can dispatch the same order
+            // at once and the later commit fails with a deadlock (1213). The
+            // other server has dispatched it, so skip it and go on with the next
+            // due order instead of ending the whole run.
+            try {
+                if ($order->shouldDispatch()) {
+                    $order->dispatch();
+                    $this->info('Order ' . $order->public_id . ' dispatched successfully (' . $order->scheduled_at . ').');
+                } else {
+                    $this->warn('Order ' . $order->public_id . ' is not ready for dispatch (' . $order->scheduled_at . ').');
+                }
+            } catch (QueryException $exception) {
+                if (!WriteConflict::isConflict($exception)) {
+                    throw $exception;
+                }
+                $this->warn('Order ' . $order->public_id . ' skipped: write conflict, another server is dispatching it (' . $order->scheduled_at . ').');
             }
         }
     }
