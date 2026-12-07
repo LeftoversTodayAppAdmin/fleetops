@@ -81,6 +81,8 @@ class FleetOpsDispatchOrdersCommandProbe extends DispatchOrders
 function fleetopsCommandsBoot(): SQLiteConnection
 {
     $connection = new SQLiteConnection(new PDO('sqlite::memory:'));
+    // Order::dispatch() queues its event with DB::afterCommit, which needs a transactions manager.
+    $connection->setTransactionManager(new Illuminate\Database\DatabaseTransactionsManager());
     $resolver   = new ConnectionResolver(['default' => $connection, 'mysql' => $connection, 'sandbox' => $connection]);
     $resolver->setDefaultConnection('mysql');
     EloquentModel::setConnectionResolver($resolver);
@@ -195,4 +197,57 @@ test('dispatch orders dispatches ready orders and warns for unready ones', funct
     expect($levels)->toContain('alert')
         ->and($connection->table('orders')->where('uuid', 'order-ready')->value('dispatched'))->toBe('1')
         ->and($connection->table('orders')->where('uuid', 'order-later')->value('dispatched'))->toBe('0');
+});
+
+// The dispatched event names the model with a core-api Str macro that is not
+// registered in package tests (same stub as InspectionFieldContractsTest).
+if (!Illuminate\Support\Str::hasMacro('humanize')) {
+    Illuminate\Support\Str::macro('humanize', fn ($value, $uppercase = true) => str_replace('_', ' ', Illuminate\Support\Str::snake((string) $value)));
+}
+
+// Fails the UPDATE of one order the way the losing server of a multi-writer
+// Galera cluster sees it when another server dispatched the order first.
+function fleetopsCommandsFailOrderUpdate(SQLiteConnection $connection, string $uuid, string $message): void
+{
+    $connection->unprepared("CREATE TRIGGER \"fail_{$uuid}\" BEFORE UPDATE ON orders WHEN OLD.uuid = '{$uuid}' BEGIN SELECT RAISE(ABORT, '{$message}'); END");
+}
+
+function fleetopsCommandsDueOrders(SQLiteConnection $connection, array $uuids): void
+{
+    foreach ($uuids as $uuid) {
+        $connection->table('orders')->insert([
+            'uuid'         => $uuid,
+            'public_id'    => str_replace('-', '_', $uuid),
+            'company_uuid' => 'company-1',
+            'status'       => 'created',
+            'dispatched'   => '0',
+            'scheduled_at' => now()->toDateTimeString(),
+        ]);
+    }
+}
+
+test('dispatch orders skips an order that lost a write conflict and dispatches the next due order', function () {
+    $connection = fleetopsCommandsBoot();
+    fleetopsCommandsDueOrders($connection, ['order-a', 'order-b', 'order-c']);
+    fleetopsCommandsFailOrderUpdate($connection, 'order-b', 'WSREP detected deadlock/conflict and aborted the transaction. Try restarting the transaction');
+
+    $command = new FleetOpsDispatchOrdersCommandProbe();
+    $command->handle();
+
+    $skipped = collect($command->messages)->filter(fn ($message) => str_contains($message[1], 'skipped'))->values();
+    expect($connection->table('orders')->where('uuid', 'order-a')->value('dispatched'))->toBe('1')
+        ->and($connection->table('orders')->where('uuid', 'order-b')->value('dispatched'))->toBe('0')
+        ->and($connection->table('orders')->where('uuid', 'order-c')->value('dispatched'))->toBe('1')
+        ->and($skipped)->toHaveCount(1)
+        ->and($skipped[0][0])->toBe('warn')
+        ->and($skipped[0][1])->toStartWith('Order order_b skipped: write conflict');
+});
+
+test('dispatch orders still stops on database errors that are not write conflicts', function () {
+    $connection = fleetopsCommandsBoot();
+    fleetopsCommandsDueOrders($connection, ['order-a', 'order-b']);
+    fleetopsCommandsFailOrderUpdate($connection, 'order-a', 'disk I/O error');
+
+    expect(fn () => (new FleetOpsDispatchOrdersCommandProbe())->handle())->toThrow(Illuminate\Database\QueryException::class);
+    expect($connection->table('orders')->where('uuid', 'order-b')->value('dispatched'))->toBe('0');
 });
