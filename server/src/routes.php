@@ -62,6 +62,10 @@ Route::prefix(config('fleetops.api.routing.prefix'))->namespace('Fleetbase\Fleet
                 $router->put('{id}', 'DriverController@update');
                 $router->delete('{id}', 'DriverController@delete');
             });
+            // positions routes: bulk driver position ingest, one transaction per call
+            $router->group(['prefix' => 'positions'], function () use ($router) {
+                $router->post('bulk', 'PositionController@bulk');
+            });
             // contacts routes
             $router->group(['prefix' => 'contacts'], function () use ($router) {
                 $router->post('/', 'ContactController@create');
