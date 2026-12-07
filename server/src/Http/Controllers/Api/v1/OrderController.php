@@ -26,6 +26,7 @@ use Fleetbase\FleetOps\Models\ServiceQuote;
 use Fleetbase\FleetOps\Models\Waypoint;
 use Fleetbase\FleetOps\Support\ResolvesOrderServiceStops;
 use Fleetbase\FleetOps\Support\Utils;
+use Fleetbase\FleetOps\Support\WriteConflict;
 use Fleetbase\Http\Controllers\Controller;
 use Fleetbase\Http\Resources\Comment as CommentResource;
 use Fleetbase\Models\Company;
@@ -34,6 +35,7 @@ use Fleetbase\Models\Setting;
 use Fleetbase\Support\Auth;
 use Fleetbase\Support\TemplateString;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Arr;
@@ -522,19 +524,34 @@ class OrderController extends Controller
             $order->purchaseServiceQuote($serviceQuote);
         }
 
-        // dispatch if flagged true
-        if ($request->boolean('dispatch')) {
-            $order->dispatch();
-        }
-
         // Ensure orchestrator_priority is never null on update either —
         // only apply the default when the key was explicitly sent as null/empty.
         if (array_key_exists('orchestrator_priority', $input) && !is_numeric($input['orchestrator_priority'])) {
             $input['orchestrator_priority'] = 50;
         }
 
-        // update the order
-        $order->update($input);
+        // Two servers updating the same order at once make one write fail with
+        // a deadlock (1213) on a multi-writer database, so the order row writes
+        // are retried, and a conflict that persists is a retryable 503 rather
+        // than a 500. The dispatched event is queued
+        // with afterCommit, so a retried dispatch still fires it once.
+        try {
+            WriteConflict::transaction([$order], function () use ($order, $input, $request) {
+                // dispatch if flagged true
+                if ($request->boolean('dispatch')) {
+                    $order->dispatch();
+                }
+
+                // update the order
+                $order->update($input);
+            });
+        } catch (QueryException $exception) {
+            if (WriteConflict::isConflict($exception)) {
+                return WriteConflict::response('order');
+            }
+
+            throw $exception;
+        }
         $order->flushAttributesCache();
 
         // load required relations

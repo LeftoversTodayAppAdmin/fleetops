@@ -25,6 +25,7 @@ use Fleetbase\FleetOps\Support\GeofenceIntersectionService;
 use Fleetbase\FleetOps\Support\OSRM;
 use Fleetbase\FleetOps\Support\ProfileAccountManager;
 use Fleetbase\FleetOps\Support\Utils;
+use Fleetbase\FleetOps\Support\WriteConflict;
 use Fleetbase\Http\Controllers\Controller;
 use Fleetbase\Http\Requests\SwitchOrganizationRequest;
 use Fleetbase\Http\Resources\Organization;
@@ -36,6 +37,7 @@ use Fleetbase\Models\UserDevice;
 use Fleetbase\Models\VerificationCode;
 use Fleetbase\Support\Auth;
 use Geocoder\Laravel\Facades\Geocoder;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Carbon;
@@ -343,17 +345,37 @@ class DriverController extends Controller
             }
         }
 
-        $driver->updateQuietly($positionData);
-        $driver->createPosition($positionData);
-
+        // A driver's row is written by every location ping. When two servers
+        // write it at once (two devices, or a ping racing an order update on
+        // another node of a multi-writer database) the loser fails with a
+        // deadlock (1213), so the location writes are retried in one
+        // transaction, and a conflict that persists is a retryable 503 rather
+        // than a 500.
         $driver->loadMissing('vehicle');
-        if ($vehicle = $driver->vehicle) {
-            $vehicleUpdateData = [...$positionData];
-            if ($vehicle->online !== $driver->online) {
-                $vehicleUpdateData['online'] = $driver->online;
+        $vehicle = $driver->vehicle;
+        try {
+            WriteConflict::transaction(array_filter([$driver, $vehicle]), function () use ($driver, $vehicle, $positionData) {
+                $driver->updateQuietly($positionData);
+                $driver->createPosition($positionData);
+
+                if ($vehicle) {
+                    $vehicleUpdateData = [...$positionData];
+                    if ($vehicle->online !== $driver->online) {
+                        $vehicleUpdateData['online'] = $driver->online;
+                    }
+                    $vehicle->updateQuietly($vehicleUpdateData);
+                    $vehicle->createPosition($positionData);
+                }
+            });
+        } catch (QueryException $exception) {
+            if (WriteConflict::isConflict($exception)) {
+                return WriteConflict::response('driver');
             }
-            $vehicle->updateQuietly($vehicleUpdateData);
-            $vehicle->createPosition($positionData);
+
+            throw $exception;
+        }
+
+        if ($vehicle) {
             broadcast(new VehicleLocationChanged($vehicle, ['driver' => $driver->public_id]));
         }
 

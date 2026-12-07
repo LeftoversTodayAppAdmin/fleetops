@@ -161,6 +161,15 @@ class FleetOpsApiDriverTrackGeofenceServiceFake
     }
 }
 
+// track() writes the location in a transaction on the driver's connection,
+// so every test needs one; the fakes never send SQL.
+beforeEach(function () {
+    $connection = new Illuminate\Database\SQLiteConnection(new PDO('sqlite::memory:'));
+    $resolver   = new Illuminate\Database\ConnectionResolver(['default' => $connection, 'mysql' => $connection]);
+    $resolver->setDefaultConnection('mysql');
+    Illuminate\Database\Eloquent\Model::setConnectionResolver($resolver);
+});
+
 test('api driver controller tracks driver locations and syncs vehicle telemetry', function () {
     Carbon::setTestNow(Carbon::parse('2026-07-27 12:00:00'));
     $GLOBALS['fleetops_api_driver_track_broadcasts'] = [];

@@ -537,6 +537,47 @@ test('api driver controller queries finds deletes and tracks empty coordinate pa
         );
 });
 
+// A driver whose location write loses a write conflict every time, like the
+// losing node of a multi-writer Galera cluster.
+class FleetOpsApiDriverConflictFake extends FleetOpsApiDriverFake
+{
+    public int $attempts = 0;
+
+    public function getCurrentOrder(): ?Order
+    {
+        return null;
+    }
+
+    public function updateQuietly(array $attributes = [], array $options = []): bool
+    {
+        $this->attempts++;
+        $pdo = new PDOException('SQLSTATE[40001]: Serialization failure: 1213 Deadlock found when trying to get lock; try restarting transaction');
+        (new ReflectionProperty(PDOException::class, 'code'))->setValue($pdo, '40001');
+
+        throw new Illuminate\Database\QueryException('mysql', 'update `drivers` set `location` = ? where `uuid` = ?', [], $pdo);
+    }
+}
+
+test('api driver controller retries a conflicting location write and then answers a retryable 503', function () {
+    fleetopsApiDriverContractsUsersTable();
+
+    $driver = new FleetOpsApiDriverConflictFake();
+    $driver->setRawAttributes(['uuid' => 'driver-uuid', 'public_id' => 'driver_public', 'city' => 'Seattle', 'country' => 'US', 'updated_at' => date('Y-m-d H:i:s')], true);
+    $driver->setRelation('vehicle', null);
+
+    $controller         = new FleetOpsApiDriverControllerProbe();
+    $controller->driver = $driver;
+
+    $response = $controller->track('driver_public', new Request(['latitude' => 47.61, 'longitude' => -122.33]));
+
+    expect($response)->toBeInstanceOf(Illuminate\Http\JsonResponse::class)
+        ->and($response->getStatusCode())->toBe(503)
+        ->and($response->headers->get('Retry-After'))->toBe('1')
+        ->and($response->getData(true))->toBe(['error' => 'The driver was being changed by another request. Please retry.'])
+        ->and($response->getContent())->not->toContain('SQLSTATE')
+        ->and($driver->attempts)->toBe(3);
+});
+
 test('api driver controller toggles driver and vehicle online state', function (mixed $incoming, bool $initial, bool $expected) {
     $vehicle = new FleetOpsApiDriverVehicleFake();
     $vehicle->setRawAttributes(['uuid' => 'vehicle-uuid', 'online' => !$expected], true);

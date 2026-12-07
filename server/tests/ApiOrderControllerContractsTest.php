@@ -673,6 +673,8 @@ test('api order controller creates orders from top-level route details and repor
 });
 
 test('api order controller updates payloads assignments service quotes and dispatch flags', function () {
+    fleetopsApiOrderContractsConnection();
+
     $order          = new FleetOpsApiOrderCrudFake();
     $payload        = new FleetOpsApiOrderPayloadFake();
     $order->payload = $payload;
@@ -728,6 +730,8 @@ test('api order controller updates payloads assignments service quotes and dispa
 });
 
 test('api order controller updates by payload id and clears route waypoints', function () {
+    fleetopsApiOrderContractsConnection();
+
     $order          = new FleetOpsApiOrderCrudFake();
     $payload        = new FleetOpsApiOrderPayloadFake();
     $order->payload = $payload;
@@ -751,6 +755,75 @@ test('api order controller updates by payload id and clears route waypoints', fu
         ->and($order->updates[0])->toMatchArray(['payload_uuid' => 'payloads-uuid'])
         ->and($cleared)->toBe(['resource' => 'order', 'order' => $order])
         ->and($payload->removedWaypoints)->toBeTrue();
+});
+
+// The order writes in update() now run in a transaction on the order's
+// connection, so the update tests need one.
+function fleetopsApiOrderContractsConnection(): void
+{
+    $connection = new Illuminate\Database\SQLiteConnection(new PDO('sqlite::memory:'));
+    $resolver   = new Illuminate\Database\ConnectionResolver(['default' => $connection, 'mysql' => $connection]);
+    $resolver->setDefaultConnection('mysql');
+    Illuminate\Database\Eloquent\Model::setConnectionResolver($resolver);
+}
+
+// An order whose UPDATE loses a write conflict the first $conflicts times,
+// like the losing node of a multi-writer Galera cluster.
+class FleetOpsApiOrderConflictFake extends FleetOpsApiOrderCrudFake
+{
+    public int $conflicts = 0;
+    public int $attempts  = 0;
+
+    public function update(array $attributes = [], array $options = []): bool
+    {
+        $this->attempts++;
+        if ($this->conflicts-- > 0) {
+            $pdo = new PDOException('SQLSTATE[40001]: Serialization failure: 1213 Deadlock found when trying to get lock; try restarting transaction');
+            (new ReflectionProperty(PDOException::class, 'code'))->setValue($pdo, '40001');
+
+            throw new Illuminate\Database\QueryException('mysql', 'update `orders` set `status` = ? where `uuid` = ?', ['ready', 'order-uuid'], $pdo);
+        }
+
+        return parent::update($attributes, $options);
+    }
+}
+
+test('api order controller retries an order update that lost a write conflict', function () {
+    fleetopsApiOrderContractsConnection();
+
+    $order             = new FleetOpsApiOrderConflictFake();
+    $order->payload    = new FleetOpsApiOrderPayloadFake();
+    $order->conflicts  = 2;
+    $controller        = new FleetOpsApiOrderCrudControllerProbe();
+    $controller->order = $order;
+
+    $response = $controller->update('order-public', new FleetOpsApiOrderUpdateRequestFake(['status' => 'ready', 'dispatch' => true]));
+
+    expect($response)->toBe(['resource' => 'order', 'order' => $order])
+        ->and($order->attempts)->toBe(3)
+        ->and($order->updates)->toHaveCount(1)
+        ->and($order->updates[0])->toMatchArray(['status' => 'ready'])
+        ->and($order->dispatchedForTest)->toBeTrue();
+});
+
+test('api order controller answers a retryable 503 without sql when the conflict persists', function () {
+    fleetopsApiOrderContractsConnection();
+
+    $order             = new FleetOpsApiOrderConflictFake();
+    $order->payload    = new FleetOpsApiOrderPayloadFake();
+    $order->conflicts  = 10;
+    $controller        = new FleetOpsApiOrderCrudControllerProbe();
+    $controller->order = $order;
+
+    $response = $controller->update('order-public', new FleetOpsApiOrderUpdateRequestFake(['status' => 'ready']));
+
+    expect($response)->toBeInstanceOf(Illuminate\Http\JsonResponse::class)
+        ->and($response->getStatusCode())->toBe(503)
+        ->and($response->headers->get('Retry-After'))->toBe('1')
+        ->and($response->getData(true))->toBe(['error' => 'The order was being changed by another request. Please retry.'])
+        ->and($response->getContent())->not->toContain('SQLSTATE')
+        ->and($order->attempts)->toBe(3)
+        ->and($order->updates)->toBe([]);
 });
 
 test('api order controller finds deletes and updates distance matrices without database records', function () {
